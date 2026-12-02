@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Code-Hex/vz/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/virtual-kubelet/virtual-kubelet/errdefs"
@@ -139,4 +140,111 @@ func TestSlotDiskPath(t *testing.T) {
 	assert.Equal(t, "", slotDiskPath(ctx, "", 2), "no annotation, no disk")
 	assert.Equal(t, filepath.Join(dir, "slot-2.img"), slotDiskPath(ctx, dir, 2))
 	assert.Equal(t, "", slotDiskPath(ctx, dir, 1), "missing image starts the VM without it")
+}
+
+// fakeVM is a VM whose state the test sets.
+type fakeVM struct {
+	mu    sync.Mutex
+	state vz.VirtualMachineState
+}
+
+func (f *fakeVM) State() vz.VirtualMachineState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.state
+}
+
+func (f *fakeVM) set(state vz.VirtualMachineState) {
+	f.mu.Lock()
+	f.state = state
+	f.mu.Unlock()
+}
+
+func fastSlotStopPolling(t *testing.T) {
+	poll, warn := slotStopPollInterval, slotStopWarnInterval
+	slotStopPollInterval, slotStopWarnInterval = 5*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { slotStopPollInterval, slotStopWarnInterval = poll, warn })
+}
+
+func TestReleaseSlotReturnsAStoppedVMsSlotAtOnce(t *testing.T) {
+	for _, state := range []vz.VirtualMachineState{vz.VirtualMachineStateStopped, vz.VirtualMachineStateError} {
+		c := &MacOSClient{vmSlots: newSlotPool(1)}
+		ctx := context.Background()
+		slot, err := c.vmSlots.acquire(ctx, key("a"), nil)
+		require.NoError(t, err)
+
+		c.releaseSlot(ctx, key("a"), &fakeVM{state: state})
+
+		waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		got, err := c.vmSlots.acquire(waitCtx, key("b"), nil)
+		cancel()
+		require.NoError(t, err, "state %v", state)
+		assert.Equal(t, slot, got)
+	}
+}
+
+func TestReleaseSlotWithoutAVMReturnsTheSlot(t *testing.T) {
+	c := &MacOSClient{vmSlots: newSlotPool(1)}
+	ctx := context.Background()
+	_, _ = c.vmSlots.acquire(ctx, key("a"), nil)
+
+	c.releaseSlot(ctx, key("a"), nil)
+
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	_, err := c.vmSlots.acquire(waitCtx, key("b"), nil)
+	require.NoError(t, err)
+}
+
+func TestReleaseSlotKeepsARunningVMsSlotUntilItStops(t *testing.T) {
+	fastSlotStopPolling(t)
+	c := &MacOSClient{vmSlots: newSlotPool(1)}
+	ctx := context.Background()
+	slot, _ := c.vmSlots.acquire(ctx, key("a"), nil)
+	vm := &fakeVM{state: vz.VirtualMachineStateRunning}
+
+	c.releaseSlot(ctx, key("a"), vm)
+
+	// The VM still runs: nobody gets its slot, across several polls and warnings.
+	waitCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	_, err := c.vmSlots.acquire(waitCtx, key("b"), nil)
+	cancel()
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// A second release for the same VM must not free anything either.
+	c.releaseSlot(ctx, key("a"), &fakeVM{state: vz.VirtualMachineStateStopped})
+	waitCtx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
+	_, err = c.vmSlots.acquire(waitCtx, key("b"), nil)
+	cancel()
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+
+	vm.set(vz.VirtualMachineStateStopped)
+	waitCtx, cancel = context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	got, err := c.vmSlots.acquire(waitCtx, key("b"), nil)
+	require.NoError(t, err)
+	assert.Equal(t, slot, got)
+}
+
+func TestSlotGuardKeepsTheSlotOfAStartedButUncommittedVM(t *testing.T) {
+	fastSlotStopPolling(t)
+	c := &MacOSClient{vmSlots: newSlotPool(1)}
+	ctx := context.Background()
+	_, _ = c.vmSlots.acquire(ctx, key("a"), nil)
+	vm := &fakeVM{state: vz.VirtualMachineStateStopping}
+	g := &slotGuard{client: c, key: key("a")}
+	g.SetInstance(vm)
+
+	g.Release(ctx)
+
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	_, err := c.vmSlots.acquire(waitCtx, key("b"), nil)
+	cancel()
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+
+	vm.set(vz.VirtualMachineStateStopped)
+	waitCtx, cancel = context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	_, err = c.vmSlots.acquire(waitCtx, key("b"), nil)
+	require.NoError(t, err)
 }

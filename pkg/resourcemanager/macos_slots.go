@@ -10,6 +10,8 @@ import (
 
 	vmdata "github.com/agoda-com/macOS-vz-kubelet/internal/data/vm"
 
+	"github.com/Code-Hex/vz/v3"
+
 	"github.com/virtual-kubelet/virtual-kubelet/errdefs"
 	"github.com/virtual-kubelet/virtual-kubelet/log"
 
@@ -75,16 +77,29 @@ func (p *slotPool) acquire(ctx context.Context, key types.NamespacedName, claim 
 // release returns the key's slot to the pool. It is a no-op when the key holds no
 // slot, so calling it twice for the same VM is safe.
 func (p *slotPool) release(key types.NamespacedName) (int, bool) {
+	slot, ok := p.detach(key)
+	if ok {
+		p.put(slot)
+	}
+	return slot, ok
+}
+
+// detach removes the key's slot from the held slots without making it free, for a
+// slot whose VM has not stopped yet. The caller hands it back with put. Like
+// release, it is a no-op when the key holds no slot.
+func (p *slotPool) detach(key types.NamespacedName) (int, bool) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	slot, ok := p.held[key]
 	if ok {
 		delete(p.held, key)
 	}
-	p.mu.Unlock()
-	if ok {
-		p.free <- slot
-	}
 	return slot, ok
+}
+
+// put makes a detached slot free again.
+func (p *slotPool) put(slot int) {
+	p.free <- slot
 }
 
 // slotGuard releases a slot acquired for a VM that never started. Commit marks the
@@ -92,8 +107,15 @@ func (p *slotPool) release(key types.NamespacedName) (int, bool) {
 type slotGuard struct {
 	client    *MacOSClient
 	key       types.NamespacedName
+	instance  vmStateReporter
 	committed atomic.Bool
 	release   sync.Once
+}
+
+// SetInstance records the VM built for the slot, so a failed start keeps the slot
+// until that VM has stopped.
+func (g *slotGuard) SetInstance(instance vmStateReporter) {
+	g.instance = instance
 }
 
 func (g *slotGuard) Commit() {
@@ -105,9 +127,27 @@ func (g *slotGuard) Release(ctx context.Context) {
 		if g.committed.Load() {
 			return
 		}
-		g.client.releaseSlot(ctx, g.key)
+		g.client.releaseSlot(ctx, g.key, g.instance)
 	})
 }
+
+// vmStateReporter is the part of a VM instance the slot pool needs;
+// *vm.VirtualMachineInstance satisfies it.
+type vmStateReporter interface {
+	State() vz.VirtualMachineState
+}
+
+// hasStopped reports whether a VM no longer runs, so its slot's disk is free.
+func hasStopped(state vz.VirtualMachineState) bool {
+	return state == vz.VirtualMachineStateStopped || state == vz.VirtualMachineStateError
+}
+
+// slotStopPollInterval is how often a slot whose VM did not stop checks again, and
+// slotStopWarnInterval how often it says it is still waiting. Variables for the tests.
+var (
+	slotStopPollInterval = 2 * time.Second
+	slotStopWarnInterval = 5 * time.Minute
+)
 
 // SlotEnvVar is set in every exec session of a VM to the VM's slot number.
 const SlotEnvVar = "MACOS_VZ_SLOT"
@@ -130,8 +170,37 @@ func (c *MacOSClient) acquireSlot(ctx context.Context, key types.NamespacedName)
 	return slot, &slotGuard{client: c, key: key}, nil
 }
 
-func (c *MacOSClient) releaseSlot(ctx context.Context, key types.NamespacedName) {
-	if slot, ok := c.vmSlots.release(key); ok {
-		log.G(ctx).WithField("slot", slot).Info("released VM slot")
+// releaseSlot gives the key's slot back once its VM has stopped. A VM that is still
+// running (a force stop that failed or has not finished) may still be writing to the
+// slot's disk, so its slot stays out of the pool until the VM stops, possibly never:
+// a host then runs fewer VMs, but two VMs never share a slot's disk. instance is nil
+// when no VM was built.
+func (c *MacOSClient) releaseSlot(ctx context.Context, key types.NamespacedName, instance vmStateReporter) {
+	slot, ok := c.vmSlots.detach(key)
+	if !ok {
+		return
 	}
+	logger := log.G(ctx).WithField("slot", slot)
+	if instance == nil || hasStopped(instance.State()) {
+		c.vmSlots.put(slot)
+		logger.Info("released VM slot")
+		return
+	}
+	logger.WithField("state", instance.State().String()).Error("VM has not stopped; keeping its slot until it does")
+	go func() {
+		poll := time.NewTicker(slotStopPollInterval)
+		defer poll.Stop()
+		lastWarning := time.Now()
+		for range poll.C {
+			if hasStopped(instance.State()) {
+				c.vmSlots.put(slot)
+				logger.Info("VM stopped; released VM slot")
+				return
+			}
+			if time.Since(lastWarning) >= slotStopWarnInterval {
+				logger.WithField("state", instance.State().String()).Error("VM still has not stopped; its slot stays held")
+				lastWarning = time.Now()
+			}
+		}
+	}()
 }

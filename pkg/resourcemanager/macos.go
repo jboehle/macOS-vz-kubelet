@@ -157,6 +157,7 @@ func (c *MacOSClient) handleVirtualMachineCreation(ctx context.Context, params V
 	if err != nil {
 		return
 	}
+	guard.SetInstance(vm)
 
 	// Start the virtual machine
 	err = vm.Start(ctx)
@@ -260,17 +261,23 @@ func (c *MacOSClient) DeleteVirtualMachine(ctx context.Context, namespace string
 	}
 
 	// Delete the info before releasing the slot, so a creation still waiting for a
-	// slot finds the info gone and gives the slot straight back.
+	// slot finds the info gone and gives the slot straight back. The slot itself only
+	// returns to the pool once the VM has stopped (see releaseSlot).
+	instance := info.Resource.Instance()
 	defer func() {
 		c.vms.Delete(namespace, name)
-		c.releaseSlot(ctx, types.NamespacedName{Namespace: namespace, Name: name})
+		var state vmStateReporter
+		if instance != nil {
+			state = instance
+		}
+		c.releaseSlot(ctx, types.NamespacedName{Namespace: namespace, Name: name}, state)
 	}()
 
 	if info.DownloadCancelFunc != nil {
 		info.DownloadCancelFunc()
 	}
 
-	if instance := info.Resource.Instance(); instance != nil {
+	if instance != nil {
 		err = c.stopVirtualMachine(ctx, instance, namespace, name, gracePeriod)
 	}
 
