@@ -102,8 +102,10 @@ func (p *slotPool) put(slot int) {
 	p.free <- slot
 }
 
-// slotGuard releases a slot acquired for a VM that never started. Commit marks the
-// VM as started; from then on the slot is released by DeleteVirtualMachine.
+// slotGuard releases a slot acquired for a VM that was never handed over: one that
+// failed to build or start, or whose pod was deleted during the creation. Commit
+// marks the hand-over (see commitCreation); from then on DeleteVirtualMachine
+// releases the slot.
 type slotGuard struct {
 	client    *MacOSClient
 	key       types.NamespacedName
@@ -156,12 +158,17 @@ const SlotEnvVar = "MACOS_VZ_SLOT"
 // SlotEnvVar to the VM's environment.
 func (c *MacOSClient) acquireSlot(ctx context.Context, key types.NamespacedName) (int, *slotGuard, error) {
 	slot, err := c.vmSlots.acquire(ctx, key, func(slot int) bool {
-		_, found := c.vms.Update(key.Namespace, key.Name, func(info vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
+		claimed := false
+		c.vms.Update(key.Namespace, key.Name, func(info vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
+			if info.Deleting {
+				return info
+			}
 			info.Slot = slot
 			info.Resource.AddEnv(corev1.EnvVar{Name: SlotEnvVar, Value: strconv.Itoa(slot)})
+			claimed = true
 			return info
 		})
-		return found
+		return claimed
 	})
 	if err != nil {
 		return 0, nil, err

@@ -55,6 +55,13 @@ func (d *VirtualMachineData) Delete(podNamespace, podName string) {
 	d.data.Delete(key)
 }
 
+// LoadAndDelete removes the VirtualMachineInfo for a specific pod and returns it.
+// The boolean reports whether it was present.
+func (d *VirtualMachineData) LoadAndDelete(podNamespace, podName string) (VirtualMachineInfo, bool) {
+	key := types.NamespacedName{Namespace: podNamespace, Name: podName}
+	return d.data.LoadAndDelete(key)
+}
+
 // All returns a map of all virtual machines stored.
 func (d *VirtualMachineData) All() map[types.NamespacedName]VirtualMachineInfo {
 	vmMap := make(map[types.NamespacedName]VirtualMachineInfo)
