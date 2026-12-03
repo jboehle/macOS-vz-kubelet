@@ -9,7 +9,11 @@ import (
 
 // VirtualMachineInfo stores the information about macOS virtual machine
 type VirtualMachineInfo struct {
-	Ref                string
+	Ref string
+	// UID is the pod's UID. A pod deleted and created again under the same
+	// namespace and name gets a new record with a new UID; the old pod's creation
+	// only changes a record with its own UID.
+	UID                string
 	Resource           resource.MacOSVirtualMachine
 	DownloadCancelFunc context.CancelFunc
 	// Slot is the VM's slot number on the host (1 to MaxVirtualMachines), or 0

@@ -12,11 +12,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/virtual-kubelet/virtual-kubelet/errdefs"
-	"k8s.io/apimachinery/pkg/types"
 )
 
-func key(name string) types.NamespacedName {
-	return types.NamespacedName{Namespace: "default", Name: name}
+// key is the slot pool's key for a pod: its UID. The tests use the pod name as UID.
+func key(name string) string {
+	return name
 }
 
 func TestSlotPoolHandsOutDistinctNumberedSlots(t *testing.T) {
@@ -232,7 +232,7 @@ func TestSlotGuardKeepsTheSlotOfAStartedButUncommittedVM(t *testing.T) {
 	ctx := context.Background()
 	_, _ = c.vmSlots.acquire(ctx, key("a"), nil)
 	vm := &fakeVM{state: vz.VirtualMachineStateStopping}
-	g := &slotGuard{client: c, key: key("a")}
+	g := &slotGuard{client: c, uid: key("a")}
 	g.SetInstance(vm)
 
 	g.Release(ctx)

@@ -90,6 +90,7 @@ func (c *MacOSClient) CreateVirtualMachine(ctx context.Context, params VirtualMa
 
 	_, loaded := c.vms.LoadOrStore(params.Namespace, params.Name, vmdata.VirtualMachineInfo{
 		Ref:      params.Image,
+		UID:      params.UID,
 		Resource: resource.NewMacOSVirtualMachine(params.Env),
 		Creating: true,
 		// Persistent SSH connection shared across every exec for this VM; dials
@@ -122,7 +123,7 @@ func (c *MacOSClient) handleVirtualMachineCreation(ctx context.Context, params V
 	// Manage download
 	downloadCtx, cancel := context.WithCancel(ctx) // create a new context to manage the download
 	defer cancel()
-	_, found := c.vms.Update(params.Namespace, params.Name, func(i vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
+	found := c.updateOwn(params.Namespace, params.Name, params.UID, func(i vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
 		i.DownloadCancelFunc = cancel
 		return i
 	})
@@ -146,7 +147,7 @@ func (c *MacOSClient) handleVirtualMachineCreation(ctx context.Context, params V
 	logger.Debug(cfg)
 
 	// Wait until a VM slot is free to proceed with the virtual machine creation
-	slot, guard, acquireErr := c.acquireSlot(ctx, types.NamespacedName{Namespace: params.Namespace, Name: params.Name})
+	slot, guard, acquireErr := c.acquireSlot(ctx, types.NamespacedName{Namespace: params.Namespace, Name: params.Name}, params.UID)
 	if acquireErr != nil {
 		err = acquireErr
 		return
@@ -169,7 +170,7 @@ func (c *MacOSClient) handleVirtualMachineCreation(ctx context.Context, params V
 	// Hand the VM and its slot over to DeleteVirtualMachine. If the pod was deleted
 	// while the VM was starting, the deletion may have run before the VM was up, so
 	// stop it here; the guard keeps the slot until it has stopped.
-	if !c.commitCreation(params.Namespace, params.Name) {
+	if !c.commitCreation(params.Namespace, params.Name, params.UID) {
 		log.G(ctx).Info("pod deleted while its VM was starting; stopping the VM")
 		if stopErr := vm.Stop(ctx); stopErr != nil {
 			log.G(ctx).WithError(stopErr).Warn("failed to stop the VM of a deleted pod")
@@ -196,7 +197,7 @@ func (c *MacOSClient) handleVirtualMachineCreation(ctx context.Context, params V
 			}
 			return
 		}
-		c.vms.Update(params.Namespace, params.Name, func(i vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
+		c.updateOwn(params.Namespace, params.Name, params.UID, func(i vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
 			i.Resource.SetPostStartFinishedAt(time.Now())
 			return i
 		})
@@ -216,7 +217,7 @@ func (c *MacOSClient) handleVirtualMachineCreation(ctx context.Context, params V
 		return
 	}
 	// Record success so the status mapper flips the macOS container Ready next poll.
-	c.vms.Update(params.Namespace, params.Name, func(i vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
+	c.updateOwn(params.Namespace, params.Name, params.UID, func(i vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
 		i.Resource.SetPostStartFinishedAt(time.Now())
 		return i
 	})
@@ -224,7 +225,7 @@ func (c *MacOSClient) handleVirtualMachineCreation(ctx context.Context, params V
 
 // finalizeVirtualMachineInfo updates the virtual machine info with the final result of the creation process.
 func (c *MacOSClient) finalizeVirtualMachineInfo(ctx context.Context, params VirtualMachineParams, err error) {
-	_, found := c.vms.Update(params.Namespace, params.Name, func(i vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
+	found := c.updateOwn(params.Namespace, params.Name, params.UID, func(i vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
 		i.DownloadCancelFunc = nil // indicate that download is no longer in progress
 		i.Creating = false
 		if err != nil {
@@ -245,7 +246,7 @@ func (c *MacOSClient) createVirtualMachineInstance(ctx context.Context, cfg conf
 		return nil, err
 	}
 
-	if !c.publishInstance(params.Namespace, params.Name, vm) {
+	if !c.publishInstance(params.Namespace, params.Name, params.UID, vm) {
 		// The pod was deleted while the VM was being built: do not start it.
 		return nil, errdefs.NotFound("virtual machine deleted while it was being created")
 	}
@@ -300,11 +301,27 @@ func (c *MacOSClient) DeleteVirtualMachine(ctx context.Context, namespace string
 	return err
 }
 
-// publishInstance records the VM built for a pod, unless the pod is being deleted.
-// It reports whether the VM may be started.
-func (c *MacOSClient) publishInstance(namespace, name string, instance *vm.VirtualMachineInstance) bool {
-	wanted := false
+// updateOwn applies update to the pod's VM info if the info is still the one this
+// pod (uid) created. After a deletion, a pod with the same namespace and name may
+// have created a new record; the old pod's creation must not change it. It reports
+// whether the update was applied.
+func (c *MacOSClient) updateOwn(namespace, name, uid string, update func(vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo) bool {
+	applied := false
 	c.vms.Update(namespace, name, func(i vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
+		if i.UID != uid {
+			return i
+		}
+		applied = true
+		return update(i)
+	})
+	return applied
+}
+
+// publishInstance records the VM built for a pod, unless the pod is being deleted
+// or its record has been replaced. It reports whether the VM may be started.
+func (c *MacOSClient) publishInstance(namespace, name, uid string, instance *vm.VirtualMachineInstance) bool {
+	wanted := false
+	c.updateOwn(namespace, name, uid, func(i vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
 		if i.Deleting {
 			return i
 		}
@@ -316,11 +333,12 @@ func (c *MacOSClient) publishInstance(namespace, name string, instance *vm.Virtu
 }
 
 // commitCreation hands a started VM's slot over to DeleteVirtualMachine, unless the
-// pod is being deleted, in which case the creation keeps the slot and stops the VM.
+// pod is being deleted or its record has been replaced, in which case the creation
+// keeps the slot and stops the VM.
 // It reports whether the hand-over happened.
-func (c *MacOSClient) commitCreation(namespace, name string) bool {
+func (c *MacOSClient) commitCreation(namespace, name, uid string) bool {
 	committed := false
-	c.vms.Update(namespace, name, func(i vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
+	c.updateOwn(namespace, name, uid, func(i vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
 		if i.Deleting {
 			return i
 		}
@@ -344,7 +362,7 @@ func (c *MacOSClient) finishDeletion(ctx context.Context, namespace, name string
 	if instance := info.Resource.Instance(); instance != nil {
 		state = instance
 	}
-	c.releaseSlot(ctx, types.NamespacedName{Namespace: namespace, Name: name}, state)
+	c.releaseSlot(ctx, info.UID, state)
 }
 
 // stopVirtualMachine stops the virtual machine instance.

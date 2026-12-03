@@ -21,19 +21,20 @@ import (
 
 // slotPool hands out the host's VM slots, numbered 1 to MaxVirtualMachines. A VM
 // holds one slot from just before it is built until it is deleted, so two running
-// VMs never share a number. The number lets a VM use per-slot host resources, such
+// VMs never share a number. Slots are held per pod UID, so a pod created again
+// under the same name never takes over the slot of the old pod's VM. The number lets a VM use per-slot host resources, such
 // as its own persistent cache disk, without any locking between the VMs.
 type slotPool struct {
 	free chan int
 
 	mu   sync.Mutex
-	held map[types.NamespacedName]int
+	held map[string]int
 }
 
 func newSlotPool(size int) *slotPool {
 	p := &slotPool{
 		free: make(chan int, size),
-		held: make(map[types.NamespacedName]int, size),
+		held: make(map[string]int, size),
 	}
 	for slot := 1; slot <= size; slot++ {
 		p.free <- slot
@@ -45,7 +46,7 @@ func newSlotPool(size int) *slotPool {
 // locked, so a concurrent release for the same key waits until claim has returned;
 // when claim reports false (the VM was deleted while waiting) the slot goes back
 // to the pool and acquire fails with NotFound.
-func (p *slotPool) acquire(ctx context.Context, key types.NamespacedName, claim func(slot int) bool) (int, error) {
+func (p *slotPool) acquire(ctx context.Context, key string, claim func(slot int) bool) (int, error) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
@@ -76,7 +77,7 @@ func (p *slotPool) acquire(ctx context.Context, key types.NamespacedName, claim 
 
 // release returns the key's slot to the pool. It is a no-op when the key holds no
 // slot, so calling it twice for the same VM is safe.
-func (p *slotPool) release(key types.NamespacedName) (int, bool) {
+func (p *slotPool) release(key string) (int, bool) {
 	slot, ok := p.detach(key)
 	if ok {
 		p.put(slot)
@@ -87,7 +88,7 @@ func (p *slotPool) release(key types.NamespacedName) (int, bool) {
 // detach removes the key's slot from the held slots without making it free, for a
 // slot whose VM has not stopped yet. The caller hands it back with put. Like
 // release, it is a no-op when the key holds no slot.
-func (p *slotPool) detach(key types.NamespacedName) (int, bool) {
+func (p *slotPool) detach(key string) (int, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	slot, ok := p.held[key]
@@ -108,7 +109,7 @@ func (p *slotPool) put(slot int) {
 // releases the slot.
 type slotGuard struct {
 	client    *MacOSClient
-	key       types.NamespacedName
+	uid       string
 	instance  vmStateReporter
 	committed atomic.Bool
 	release   sync.Once
@@ -129,7 +130,7 @@ func (g *slotGuard) Release(ctx context.Context) {
 		if g.committed.Load() {
 			return
 		}
-		g.client.releaseSlot(ctx, g.key, g.instance)
+		g.client.releaseSlot(ctx, g.uid, g.instance)
 	})
 }
 
@@ -156,10 +157,10 @@ const SlotEnvVar = "MACOS_VZ_SLOT"
 
 // acquireSlot blocks until a VM slot is free, records it in the VM's info and adds
 // SlotEnvVar to the VM's environment.
-func (c *MacOSClient) acquireSlot(ctx context.Context, key types.NamespacedName) (int, *slotGuard, error) {
-	slot, err := c.vmSlots.acquire(ctx, key, func(slot int) bool {
+func (c *MacOSClient) acquireSlot(ctx context.Context, key types.NamespacedName, uid string) (int, *slotGuard, error) {
+	slot, err := c.vmSlots.acquire(ctx, uid, func(slot int) bool {
 		claimed := false
-		c.vms.Update(key.Namespace, key.Name, func(info vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
+		c.updateOwn(key.Namespace, key.Name, uid, func(info vmdata.VirtualMachineInfo) vmdata.VirtualMachineInfo {
 			if info.Deleting {
 				return info
 			}
@@ -174,7 +175,7 @@ func (c *MacOSClient) acquireSlot(ctx context.Context, key types.NamespacedName)
 		return 0, nil, err
 	}
 	log.G(ctx).WithField("slot", slot).Info("acquired VM slot")
-	return slot, &slotGuard{client: c, key: key}, nil
+	return slot, &slotGuard{client: c, uid: uid}, nil
 }
 
 // releaseSlot gives the key's slot back once its VM has stopped. A VM that is still
@@ -182,8 +183,8 @@ func (c *MacOSClient) acquireSlot(ctx context.Context, key types.NamespacedName)
 // slot's disk, so its slot stays out of the pool until the VM stops, possibly never:
 // a host then runs fewer VMs, but two VMs never share a slot's disk. instance is nil
 // when no VM was built.
-func (c *MacOSClient) releaseSlot(ctx context.Context, key types.NamespacedName, instance vmStateReporter) {
-	slot, ok := c.vmSlots.detach(key)
+func (c *MacOSClient) releaseSlot(ctx context.Context, uid string, instance vmStateReporter) {
+	slot, ok := c.vmSlots.detach(uid)
 	if !ok {
 		return
 	}
